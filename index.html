@@ -533,6 +533,10 @@
   </div>
 
   <script>
+    const SUPABASE_URL = "https://ntrqlnvmilapojqmvvzx.supabase.co";
+    const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_Hwtd_dXCacoz9k1vQvjbBA_UZf_lnss";
+    const SUPABASE_ROW_ID = "main_state";
+
     const STORAGE_KEY = "CCLS_SETIF_SEEDS_SYSTEM_V6";
     const SESSION_KEY = "CCLS_SETIF_ACTIVE_SESSION_V6";
     const LOW_STOCK_LIMIT = 50;
@@ -580,6 +584,54 @@
       ]
     };
 
+    function isSupabaseConfigured() {
+      return Boolean(SUPABASE_URL && SUPABASE_PUBLISHABLE_KEY);
+    }
+
+    function getSupabaseHeaders() {
+      return {
+        "Content-Type": "application/json",
+        "apikey": SUPABASE_PUBLISHABLE_KEY,
+        "Authorization": `Bearer ${SUPABASE_PUBLISHABLE_KEY}`,
+        "Prefer": "return=representation,resolution=merge-duplicates"
+      };
+    }
+
+    async function fetchRemoteState() {
+      if (!isSupabaseConfigured()) return null;
+      const endpoint = `${SUPABASE_URL}/rest/v1/app_storage?id=eq.${encodeURIComponent(SUPABASE_ROW_ID)}&select=data`;
+      const res = await fetch(endpoint, {
+        method: "GET",
+        headers: getSupabaseHeaders(),
+        cache: "no-store"
+      });
+      if (!res.ok) {
+        throw new Error(`Supabase GET failed (${res.status})`);
+      }
+      const rows = await res.json();
+      if (!Array.isArray(rows) || rows.length === 0 || !rows[0].data) {
+        return null;
+      }
+      return normalizeState(rows[0].data);
+    }
+
+    async function pushRemoteState(nextState) {
+      if (!isSupabaseConfigured()) return;
+      const endpoint = `${SUPABASE_URL}/rest/v1/app_storage?on_conflict=id`;
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: getSupabaseHeaders(),
+        body: JSON.stringify([{
+          id: SUPABASE_ROW_ID,
+          data: nextState,
+          updated_at: new Date().toISOString()
+        }])
+      });
+      if (!res.ok) {
+        throw new Error(`Supabase POST failed (${res.status})`);
+      }
+    }
+
     function cloneInitial() {
       return JSON.parse(JSON.stringify(INITIAL_STATE));
     }
@@ -606,18 +658,18 @@
       return parsed;
     }
 
-    function loadState() {
+    function loadLocalCache() {
       try {
         const raw = localStorage.getItem(STORAGE_KEY);
-        if (!raw) {
-          const fresh = cloneInitial();
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh));
-          return fresh;
-        }
+        if (!raw) return cloneInitial();
         return normalizeState(JSON.parse(raw));
       } catch (_) {
         return cloneInitial();
       }
+    }
+
+    function writeLocalCache(nextState) {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
     }
 
     function loadSession() {
@@ -639,7 +691,7 @@
       }
     }
 
-    let state = loadState();
+    let state = loadLocalCache();
     let session = loadSession(); // null | { role: 'agent', warehouseId: string } | { role: 'admin' }
     let entryMode = "quick"; // 'quick' | 'devis'
     let adminBarChart = null;
@@ -647,7 +699,37 @@
     let editingLogId = null;
 
     function saveState() {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      writeLocalCache(state);
+      pushRemoteState(state).catch(err => {
+        console.error("خطأ في مزامنة البيانات مع Supabase:", err);
+      });
+    }
+
+    async function syncFromCloud(isSilent = true) {
+      if (!isSupabaseConfigured()) return;
+      try {
+        const remote = await fetchRemoteState();
+        if (remote) {
+          const remoteStr = JSON.stringify(remote);
+          if (remoteStr !== JSON.stringify(state)) {
+            state = remote;
+            writeLocalCache(state);
+            if (!session) {
+              switchView();
+            } else if (session.role === "agent" && !isUserTypingInForms()) {
+              renderAgentWorkspace(true);
+            } else if (session.role === "admin" && !isUserTypingInForms()) {
+              renderAdminWorkspace(isSilent);
+            }
+          }
+        } else {
+          await pushRemoteState(state);
+        }
+      } catch (err) {
+        if (!isSilent) {
+          console.error("تعذر جلب البيانات من Supabase:", err);
+        }
+      }
     }
 
     function addAlert(type, text) {
@@ -713,8 +795,10 @@
     }
 
     // ==================== 1. الدخول الموحد ====================
-    document.getElementById("unifiedLoginForm").addEventListener("submit", (e) => {
+    document.getElementById("unifiedLoginForm").addEventListener("submit", async (e) => {
       e.preventDefault();
+      await syncFromCloud(true);
+
       const u = document.getElementById("loginUsername").value.trim();
       const p = document.getElementById("loginPassword").value;
       const errEl = document.getElementById("unifiedLoginError");
@@ -841,7 +925,7 @@
         if (r.status === "approved") {
           badge = `<span class="px-2.5 py-0.5 rounded-full font-bold bg-green-100 text-green-800">مقبول (+${r.qty} ق)</span>`;
         } else if (r.status === "rejected") {
-          badge = `<span class="px-2.5 py-0.5 rounded-full font-bold bg-red-100 text-red-800">مرفوض</span>`;
+          badge = `<span class="px-2.5 py-1 rounded-full font-bold bg-red-100 text-red-800">مرفوض</span>`;
         }
         return `
           <div class="p-3 rounded-xl border border-[#EFEAE0] bg-[#FAF8F3] flex flex-wrap items-center justify-between gap-2">
@@ -1062,7 +1146,7 @@
     });
 
     document.getElementById("adminResetBtn").addEventListener("click", () => {
-      if (!confirm("استعادة البيانات الأولية وإلغاء كل التعديلات المحلية؟")) return;
+      if (!confirm("استعادة البيانات الأولية وإلغاء كل التعديلات؟")) return;
       state = cloneInitial();
       saveState();
       renderAdminWorkspace(false);
@@ -1684,22 +1768,13 @@
       msg.classList.remove("hidden");
     });
 
-    // مزامنة صامتة كل 5 ثوانٍ دون وميض أو مقاطعة للكتابة
+    // مزامنة سحابية كل 5 ثوانٍ دون وميض أو مقاطعة للكتابة
     setInterval(() => {
-      if (!session || isUserTypingInForms()) return;
-      const fresh = loadState();
-      const freshStr = JSON.stringify(fresh);
-      if (freshStr !== JSON.stringify(state)) {
-        state = fresh;
-        if (session.role === "agent") {
-          renderAgentWorkspace(true);
-        } else if (session.role === "admin") {
-          renderAdminWorkspace(true);
-        }
-      }
+      syncFromCloud(true);
     }, 5000);
 
     switchView();
+    syncFromCloud(false);
   </script>
 </body>
 </html>
